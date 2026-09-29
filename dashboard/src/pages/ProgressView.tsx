@@ -1,14 +1,16 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
-  getAccountProgress,
+  getProfileProgress,
   getAccounts,
   getQueueStatus,
   abortIngestion,
   pauseIngestion,
   resumeIngestion,
   deleteJob,
-  type AccountProgress,
+  retryFailedJobs,
+  clearFailedJobs,
+  type ProfileProgress,
   type PostProgress,
   type QueueMetrics,
 } from '../lib/api';
@@ -29,6 +31,7 @@ import {
   Cpu,
   AlertCircle,
   Trash2,
+  ArrowLeft,
 } from 'lucide-react';
 import { AddAccountForm } from '../components/AddAccountForm';
 import React from 'react';
@@ -47,11 +50,18 @@ const QueueStatsSection = ({
   queueName: string;
 }) => {
   const queryClient = useQueryClient();
+  const invalidate = () => queryClient.invalidateQueries({ queryKey: ['queue-status'] });
   const deleteMutation = useMutation({
     mutationFn: ({ id }: { id: string }) => deleteJob(queueName, id),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['queue-status'] });
-    },
+    onSuccess: invalidate,
+  });
+  const retryMutation = useMutation({
+    mutationFn: () => retryFailedJobs(queueName),
+    onSuccess: invalidate,
+  });
+  const clearMutation = useMutation({
+    mutationFn: () => clearFailedJobs(queueName),
+    onSuccess: invalidate,
   });
 
   const stats = [
@@ -116,16 +126,35 @@ const QueueStatsSection = ({
 
       {metrics.failed && metrics.failed.length > 0 && (
         <div style={{ marginTop: '0.5rem' }}>
-          <p
-            style={{
-              fontSize: '0.75rem',
-              fontWeight: 600,
-              color: '#ef4444',
-              marginBottom: '0.5rem',
-            }}
-          >
-            Recent Failures:
-          </p>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
+            <p style={{ fontSize: '0.75rem', fontWeight: 600, color: '#ef4444', margin: 0 }}>
+              Recent Failures:
+            </p>
+            <div style={{ display: 'flex', gap: '0.4rem' }}>
+              <button
+                onClick={() => retryMutation.mutate()}
+                disabled={retryMutation.isPending}
+                style={{
+                  fontSize: '0.7rem', padding: '2px 8px', borderRadius: 4, cursor: 'pointer',
+                  background: 'rgba(59,130,246,0.15)', border: '1px solid rgba(59,130,246,0.4)',
+                  color: '#60a5fa',
+                }}
+              >
+                {retryMutation.isPending ? '…' : '↺ Retry all'}
+              </button>
+              <button
+                onClick={() => clearMutation.mutate()}
+                disabled={clearMutation.isPending}
+                style={{
+                  fontSize: '0.7rem', padding: '2px 8px', borderRadius: 4, cursor: 'pointer',
+                  background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.3)',
+                  color: '#f87171',
+                }}
+              >
+                {clearMutation.isPending ? '…' : '✕ Clear all'}
+              </button>
+            </div>
+          </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
             {metrics.failed.slice(0, 3).map((job) => (
               <div
@@ -181,7 +210,7 @@ const ActiveJobs = ({
   jobs,
   username,
 }: {
-  jobs: AccountProgress['activeJobs'];
+  jobs: ProfileProgress['activeJobs'];
   username: string;
 }) => {
   const queryClient = useQueryClient();
@@ -288,6 +317,7 @@ const ActiveJobs = ({
       {jobs.map((job) => {
         const isIngestion = job.name === 'start-ingestion';
         const isDownload = job.name === 'process-media';
+        const isOptimize = job.name === 'optimize-media';
         const isCompute =
           job.name === 'compute-video' ||
           job.name === 'compute-image' ||
@@ -300,6 +330,7 @@ const ActiveJobs = ({
         if (isIngestion)
           label = `Scraping & Ingesting: ${job.progressData?.step || 'Waiting for actor...'}`;
         if (isDownload) label = `Downloading Media: ${job.data?.mediaId?.slice(0, 8) || '...'}`;
+        if (isOptimize) label = `Optimizing: ${job.data?.mediaId?.slice(0, 8) || '...'}`;
         if (isCompute) label = `${job.progressData?.step || 'Computing...'}`;
 
         return (
@@ -392,7 +423,7 @@ const ProgressBar = ({
 
 // ─── Summary Header ──────────────────────────────────────────────────────────
 
-const SummaryCards = ({ summary }: { summary: AccountProgress['summary'] }) => {
+const SummaryCards = ({ summary }: { summary: ProfileProgress['summary'] }) => {
   const cards = [
     { label: 'Total Posts', value: summary.totalPosts, color: '#8b5cf6' },
     { label: 'Media Files', value: summary.totalMedia, color: '#3b82f6' },
@@ -492,7 +523,9 @@ const PostRow = ({ post }: { post: PostProgress }) => {
 export const ProgressView = () => {
   const { data: accounts } = useQuery({ queryKey: ['accounts'], queryFn: getAccounts });
   const location = useLocation();
+  const navigate = useNavigate();
   const [selected, setSelected] = React.useState<string | null>(null);
+  const fromPath: string | undefined = (location.state as any)?.from;
   const [showQueues, setShowQueues] = React.useState(false);
 
   const { data: queueStatus } = useQuery({
@@ -528,12 +561,13 @@ export const ProgressView = () => {
     dataUpdatedAt,
   } = useQuery({
     queryKey: ['progress', selected],
-    queryFn: () => getAccountProgress(selected!),
+    queryFn: () => getProfileProgress(selected!),
     enabled: !!selected,
     refetchInterval: 5000, // Refresh every 5s for smoother progress
   });
 
-  const isIdle = !isLoading && progress?.activeJobs.length === 0;
+  const activePhase = progress?.summary.phase;
+  const isIdle = !isLoading && progress?.activeJobs.length === 0 && (!activePhase || activePhase === 'idle' || activePhase === 'finished');
 
   return (
     <div className="fade-in" style={{ maxWidth: 900, margin: '0 auto' }}>
@@ -545,7 +579,15 @@ export const ProgressView = () => {
           marginBottom: '1.5rem',
         }}
       >
-        <h2 style={{ margin: 0 }}>Ingestion Progress</h2>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
+          <button
+            onClick={() => fromPath ? navigate(fromPath) : navigate(-1)}
+            style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', background: 'none', border: 'none', color: '#58a6ff', cursor: 'pointer', padding: 0, fontSize: '0.875rem', fontWeight: 500 }}
+          >
+            <ArrowLeft size={16} /> Go back
+          </button>
+          <h2 style={{ margin: 0 }}>Ingestion Progress</h2>
+        </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
           <button
@@ -617,6 +659,12 @@ export const ProgressView = () => {
             icon={<Cpu size={18} />}
             queueName="compute"
           />
+          <QueueStatsSection
+            title="Optimization"
+            metrics={queueStatus.optimization}
+            icon={<Activity size={18} />}
+            queueName="optimization"
+          />
         </div>
       )}
 
@@ -650,7 +698,9 @@ export const ProgressView = () => {
                 />
                 <p style={{ margin: 0, fontWeight: 600, color: 'white' }}>No Active Processes</p>
                 <p style={{ margin: 0, fontSize: '0.9rem' }}>
-                  Everything is up to date for @{selected}.
+                  {activePhase && activePhase !== 'idle' && activePhase !== 'finished'
+                    ? `Phase: ${activePhase} — workers may be between jobs`
+                    : `Everything is up to date for @${selected}.`}
                 </p>
               </div>
               <div
@@ -699,6 +749,14 @@ export const ProgressView = () => {
               color="#10b981"
               height={12}
             />
+            {progress.summary.localMedia > 0 && (
+              <ProgressBar
+                pct={progress.summary.optimizePct}
+                label={`Optimization: ${progress.summary.optimizedMedia} / ${progress.summary.localMedia} files`}
+                color="#f59e0b"
+                height={12}
+              />
+            )}
             <ProgressBar
               pct={progress.summary.transcriptPct}
               label={`Transcriptions: ${progress.summary.transcribedPosts} / ${progress.summary.videoPostsTotal} video posts`}

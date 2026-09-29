@@ -5,23 +5,24 @@ import {
 } from '../../services/intelligence.service';
 import { dispatchToZazu } from './zazu.dispatcher';
 import { logger } from '../../utils/logger';
-import { prisma } from '../../db/prisma';
+import { prisma } from '../../modules/shared/prisma';
+import { upsertSocialProfile } from '../../modules/shared/upsert-social-profile';
 import { toZonedTime } from 'date-fns-tz';
-import type { BrandIntelligence, BrandTarget, IgProfile } from '@prisma/client';
+import type { Brand, CategoryMembership, SocialProfile } from '../../../node_modules/.prisma/client';
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-type BrandWithTargets = BrandIntelligence & {
-  targets: (BrandTarget & { igProfile: IgProfile })[];
+type BrandWithCommentMemberships = Brand & {
+  categoryMemberships: (CategoryMembership & { socialProfile: SocialProfile | null })[];
 };
 
 // ---------------------------------------------------------------------------
 // Window logic
 // ---------------------------------------------------------------------------
 
-export function isInWindow(brand: BrandIntelligence, now: Date): boolean {
+export function isInWindow(brand: Brand, now: Date): boolean {
   if (!brand.windowStart || !brand.windowEnd) return false;
 
   const zoned = toZonedTime(now, brand.timezone);
@@ -46,14 +47,14 @@ export function isInWindow(brand: BrandIntelligence, now: Date): boolean {
 export const runProactiveFanout = async (now: Date = new Date()): Promise<void> => {
   logger.info(`[FanoutProcessor] Starting smart fanout cycle at ${now.toISOString()}...`);
 
-  const allBrands = (await prisma.brandIntelligence.findMany({
+  const allBrands = (await prisma.brand.findMany({
     include: {
-      targets: {
-        where: { targetType: 'monitored', isActive: true },
-        include: { igProfile: true },
+      categoryMemberships: {
+        where: { category: 'COMMENT', isActive: true, socialProfileId: { not: null } },
+        include: { socialProfile: true },
       },
     },
-  })) as BrandWithTargets[];
+  })) as BrandWithCommentMemberships[];
 
   if (allBrands.length === 0) {
     logger.info(`[FanoutProcessor] No active brands. Exiting.`);
@@ -67,13 +68,15 @@ export const runProactiveFanout = async (now: Date = new Date()): Promise<void> 
     const thresholdMs = inWindow ? 15 * 60 * 1000 : 60 * 60 * 1000;
     const cutoff = new Date(now.getTime() - thresholdMs);
 
-    for (const target of brand.targets) {
-      const lastScrape = target.igProfile.lastScrapedAt;
+    for (const membership of brand.categoryMemberships) {
+      if (!membership.socialProfile) continue;
+      const lastScrape = membership.socialProfile.lastScrapedAt;
+      const profileUsername = membership.socialProfile.username;
       if (!lastScrape || lastScrape < cutoff) {
-        if (!eligibleTargets.has(target.username)) {
-          eligibleTargets.set(target.username, new Set());
+        if (!eligibleTargets.has(profileUsername)) {
+          eligibleTargets.set(profileUsername, new Set());
         }
-        eligibleTargets.get(target.username)!.add(brand.brandId);
+        eligibleTargets.get(profileUsername)!.add(brand.id);
       }
     }
   }
@@ -98,12 +101,12 @@ export const runProactiveFanout = async (now: Date = new Date()): Promise<void> 
     return;
   }
 
-  await prisma.igProfile.updateMany({
+  await prisma.socialProfile.updateMany({
     where: { username: { in: usernames } },
     data: { lastScrapedAt: now },
   });
 
-  const brandMap = new Map(allBrands.map((b) => [b.brandId, b]));
+  const brandMap = new Map(allBrands.map((b) => [b.id, b]));
 
   for (const item of scrapedItems) {
     const interestedBrandIds = eligibleTargets.get(item.ownerUsername);
@@ -113,23 +116,36 @@ export const runProactiveFanout = async (now: Date = new Date()): Promise<void> 
       const brand = brandMap.get(brandId);
       if (!brand) continue;
 
+      // Upsert using the stable Instagram numeric ID (ownerId) so renames don't create duplicates.
+      const socialProfile = await upsertSocialProfile({
+        platform: 'instagram',
+        username: item.ownerUsername,
+        externalId: item.ownerId ?? null,
+      });
+
       let localPost = await prisma.post.findFirst({
         where: {
-          OR: [{ instagramId: item.id }, { instagramUrl: item.url }],
+          OR: [{ platformId: item.id }, { url: item.url }],
         },
       });
 
       if (!localPost) {
         localPost = await prisma.post.create({
           data: {
-            instagramId: item.id,
-            instagramUrl: item.url,
+            platformId: item.id,
+            url: item.url,
             username: item.ownerUsername,
+            socialProfileId: socialProfile?.id ?? null,
             caption: item.caption ?? '',
             postedAt: new Date(item.timestamp),
-            likes: item.likesCount ?? 0,
-            comments: item.commentsCount ?? 0,
+            likes: Math.max(0, item.likesCount ?? 0),
+            comments: Math.max(0, item.commentsCount ?? 0),
           },
+        });
+      } else if (!localPost.socialProfileId && socialProfile) {
+        await prisma.post.update({
+          where: { id: localPost.id },
+          data: { socialProfileId: socialProfile.id },
         });
       }
 
@@ -151,26 +167,27 @@ export const runProactiveFanout = async (now: Date = new Date()): Promise<void> 
       });
       const lastSelectedComments = lastSelectedFeedbacks.map((f) => f.commentText);
 
-      const brandTarget = brand.targets.find((t) => t.username === item.ownerUsername);
-
       logger.info(
         `[FanoutProcessor] Generating ${brand.suggestionsCount} comment(s) for brand ${brandId} on @${item.ownerUsername}...`,
       );
 
       try {
+        const membership = brand.categoryMemberships.find(
+          (m) => m.socialProfile?.username === item.ownerUsername,
+        );
+
         const suggestionParams: CommentSuggestionParams = {
           post: {
             caption: item.caption ?? '',
             transcriptText: undefined,
-            instagramUrl: item.url,
+            url: item.url,
             targetUsername: item.ownerUsername,
           },
           brand: {
-            voicePrompt: brand.voicePrompt,
-            commentStrategy: brand.commentStrategy,
+            commentPrompt: brand.commentPrompt,
             suggestionsCount: brand.suggestionsCount,
           },
-          profileStrategy: brandTarget?.profileStrategy ?? null,
+          profileCommentPrompt: membership?.commentPrompt ?? null,
           lastSelectedComments,
         };
 

@@ -1,358 +1,286 @@
-import { useQuery } from '@tanstack/react-query';
-import { useParams } from 'react-router-dom';
-import { getInspoItems, getInspoDigest } from '../lib/api';
-import { Sparkles, RefreshCw, MessageSquare, ExternalLink, Calendar } from 'lucide-react';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useParams, Link, useLocation } from 'react-router-dom';
+import { getVoicenotes, getYoutubeVideos, getBlogPosts, retryYoutubeVideo, retryBlogPost } from '../lib/api';
+import { Sparkles, Youtube, FileText, ExternalLink, RefreshCw, Loader2 } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
+import { BrandCategoryLayout } from './BrandCategoryLayout';
+import { StatusBadge } from '../components/StatusBadge';
 
 export const BrandInspoBaseView = () => {
   const { brandId } = useParams<{ brandId: string }>();
 
-  // 1. Fetch Inspo Items
-  const { data: items, isLoading: loadingItems } = useQuery({
-    queryKey: ['inspo-items', brandId],
-    queryFn: () => getInspoItems(brandId!),
+  const { data: voicenotes, isLoading: loadingVoicenotes } = useQuery({
+    queryKey: ['voicenotes', brandId],
+    queryFn: () => getVoicenotes(brandId!),
     enabled: !!brandId,
   });
 
-  // 2. Fetch Latest Synthesis
-  const {
-    data: digest,
-    isLoading: loadingDigest,
-    refetch: refetchDigest,
-    isFetching: fetchingDigest,
-  } = useQuery({
-    queryKey: ['inspo-digest', brandId],
-    queryFn: () => getInspoDigest(brandId!),
+  const { data: youtubeVideos, isLoading: loadingYoutube } = useQuery({
+    queryKey: ['inspo-youtube', brandId],
+    queryFn: () => getYoutubeVideos(brandId!),
     enabled: !!brandId,
   });
 
-  if (loadingItems || loadingDigest) return <div>Loading InspoBase...</div>;
+  const { data: blogPosts, isLoading: loadingBlog } = useQuery({
+    queryKey: ['inspo-blog', brandId],
+    queryFn: () => getBlogPosts(brandId!),
+    enabled: !!brandId,
+  });
 
   return (
-    <div className="fade-in">
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          marginBottom: '2rem',
-        }}
-      >
-        <h1 style={{ margin: 0, fontSize: '2rem' }}>InspoBase</h1>
-        <button
-          onClick={() => refetchDigest()}
-          disabled={fetchingDigest}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '0.5rem',
-            padding: '0.6rem 1rem',
-            background: 'rgba(88, 166, 255, 0.15)',
-            color: '#58a6ff',
-            border: '1px solid rgba(88, 166, 255, 0.3)',
-            borderRadius: '6px',
-            cursor: 'pointer',
-            fontWeight: 600,
-          }}
-        >
-          <RefreshCw size={16} className={fetchingDigest ? 'spin' : ''} />
-          {fetchingDigest ? 'Synthesizing...' : 'Trigger Synthesis'}
-        </button>
+    <BrandCategoryLayout
+      category="INSPO"
+      targetType="inspo"
+      title="InspoBase"
+      icon={<Sparkles size={28} style={{ color: '#d29922' }} />}
+      accentColor="#d29922"
+      description="Profiles and posts that fuel your brand's creative direction."
+      extraTabs={[
+        {
+          key: 'voicenotes',
+          label: `Voicenotes${!loadingVoicenotes ? ` (${voicenotes?.length ?? 0})` : ''}`,
+          content: <VoicenotesTab voicenotes={voicenotes ?? []} loading={loadingVoicenotes} />,
+        },
+        {
+          key: 'youtube',
+          label: `YouTube${!loadingYoutube ? ` (${youtubeVideos?.length ?? 0})` : ''}`,
+          content: <YoutubeTab videos={youtubeVideos ?? []} loading={loadingYoutube} brandId={brandId!} />,
+        },
+        {
+          key: 'blog',
+          label: `Blog${!loadingBlog ? ` (${blogPosts?.length ?? 0})` : ''}`,
+          content: <BlogTab posts={blogPosts ?? []} loading={loadingBlog} brandId={brandId!} />,
+        },
+      ]}
+    />
+  );
+};
+
+
+const VoicenotesTab = ({ voicenotes, loading }: { voicenotes: any[]; loading: boolean }) => {
+  const location = useLocation();
+
+  if (loading) return <div style={{ color: '#8b949e' }}>Loading voicenotes...</div>;
+
+  if (voicenotes.length === 0) {
+    return (
+      <div style={{ padding: '2rem', textAlign: 'center', color: '#8b949e', border: '1px dashed var(--border)', borderRadius: '10px' }}>
+        No voicenotes captured yet. Send a voice message to Zazŭ to capture content ideas.
       </div>
+    );
+  }
 
-      {/* Synthesis Section */}
-      <section style={{ marginBottom: '3rem' }}>
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '0.5rem',
-            marginBottom: '1rem',
-            color: '#c9d1d9',
-          }}
-        >
-          <Sparkles size={18} style={{ color: '#d29922' }} />
-          <h2 style={{ fontSize: '1.25rem', margin: 0, border: 'none' }}>
-            Current Creative Direction
-          </h2>
-        </div>
-
-        {digest ? (
-          <div
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+      {voicenotes.map((v: any) => {
+        const preview = v.cleanTranscription.length > 200
+          ? v.cleanTranscription.slice(0, 200).trimEnd() + '…'
+          : v.cleanTranscription;
+        return (
+          <Link
+            key={v.id}
+            to={`/voicenotes/${v.id}`}
+            state={{ backTo: location.pathname + location.search }}
             style={{
-              background: 'var(--card-bg)',
-              border: '1px solid var(--border)',
-              borderRadius: '12px',
-              padding: '1.5rem',
-              position: 'relative',
-              overflow: 'hidden',
+              background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: '10px',
+              padding: '1.1rem 1.2rem', display: 'flex', flexDirection: 'column', gap: '0.5rem',
+              textDecoration: 'none', color: 'inherit', transition: 'border-color 0.15s',
             }}
+            onMouseEnter={(e) => (e.currentTarget.style.borderColor = '#58a6ff66')}
+            onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'var(--border)')}
           >
-            <div
-              style={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                width: '4px',
-                height: '100%',
-                background: 'linear-gradient(to bottom, #d29922, #58a6ff)',
-              }}
-            />
+            <span style={{ fontSize: '0.72rem', color: '#8b949e' }}>
+              {formatDistanceToNow(new Date(v.createdAt), { addSuffix: true })}
+            </span>
+            <p style={{ margin: 0, fontSize: '0.88rem', color: '#c9d1d9', lineHeight: 1.55 }}>{preview}</p>
+          </Link>
+        );
+      })}
+    </div>
+  );
+};
 
-            <p
+const YoutubeTab = ({ videos, loading, brandId }: { videos: any[]; loading: boolean; brandId: string }) => {
+  const location = useLocation();
+  const qc = useQueryClient();
+  const retry = useMutation({
+    mutationFn: (id: string) => retryYoutubeVideo(id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['inspo-youtube', brandId] }),
+  });
+
+  if (loading) return <div style={{ color: '#8b949e' }}>Loading YouTube videos...</div>;
+
+  if (videos.length === 0) {
+    return (
+      <div style={{ padding: '2rem', textAlign: 'center', color: '#8b949e', border: '1px dashed var(--border)', borderRadius: '10px' }}>
+        No YouTube videos added yet. Paste a YouTube URL in "Add to InspoBase".
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '1rem' }}>
+      {videos.map((v) => (
+        <Link
+          key={v.id}
+          to={`/youtube-videos/${v.id}`}
+          state={{ backTo: location.pathname + location.search }}
+          style={{
+            background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: '10px',
+            overflow: 'hidden', textDecoration: 'none', color: 'inherit', display: 'block',
+            transition: 'border-color 0.15s',
+          }}
+          onMouseEnter={(e) => (e.currentTarget.style.borderColor = '#58a6ff66')}
+          onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'var(--border)')}
+        >
+          <div style={{ position: 'relative', aspectRatio: '16/9', background: '#0d1117' }}>
+            <img
+              src={`https://img.youtube.com/vi/${v.videoId}/mqdefault.jpg`}
+              alt={v.title ?? 'YouTube video'}
+              style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+            />
+            <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.25)' }}>
+              <Youtube size={36} style={{ color: '#ff0000', filter: 'drop-shadow(0 2px 4px rgba(0,0,0,0.8))' }} />
+            </div>
+            <a
+              href={v.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              title="Open on YouTube"
               style={{
-                lineHeight: '1.6',
-                fontSize: '1.05rem',
-                color: '#f0f6fc',
-                whiteSpace: 'pre-wrap',
-                margin: 0,
+                position: 'absolute', top: '6px', right: '6px',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                width: '26px', height: '26px', borderRadius: '6px',
+                background: 'rgba(0,0,0,0.65)', color: '#fff', textDecoration: 'none',
               }}
             >
-              {digest.content}
-            </p>
-
-            {digest.attachedUrls && digest.attachedUrls.length > 0 && (
-              <div
+              <ExternalLink size={13} />
+            </a>
+          </div>
+          <div style={{ padding: '0.9rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <p style={{ margin: 0, fontSize: '0.88rem', fontWeight: 600, color: '#f0f6fc', lineHeight: 1.4 }}>
+                {v.title ?? 'Untitled video'}
+              </p>
+              <StatusBadge status={v.status} />
+            </div>
+            {v.channelName && (
+              <span style={{ fontSize: '0.75rem', color: '#8b949e' }}>{v.channelName}</span>
+            )}
+            {v.failureReason && (
+              <span style={{ fontSize: '0.72rem', color: '#f85149' }} title={v.failureReason}>
+                {v.failureReason === 'duration_limit_exceeded' ? 'Video exceeds 60-minute limit' : v.failureReason}
+              </span>
+            )}
+            {v.status === 'failed' && (
+              <button
+                onClick={(e) => { e.preventDefault(); e.stopPropagation(); retry.mutate(v.id); }}
+                disabled={retry.isPending}
                 style={{
-                  marginTop: '1.5rem',
-                  borderTop: '1px solid var(--border)',
-                  paddingTop: '1rem',
+                  display: 'inline-flex', alignItems: 'center', gap: '0.35rem', alignSelf: 'flex-start',
+                  padding: '0.3rem 0.65rem', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 600,
+                  background: 'rgba(88,166,255,0.1)', border: '1px solid rgba(88,166,255,0.3)',
+                  color: '#58a6ff', cursor: 'pointer',
                 }}
               >
-                <span
-                  style={{
-                    fontSize: '0.8rem',
-                    color: '#8b949e',
-                    textTransform: 'uppercase',
-                    letterSpacing: '0.05em',
-                  }}
-                >
-                  Top Influences
-                </span>
-                <div style={{ display: 'flex', gap: '8px', marginTop: '0.5rem', flexWrap: 'wrap' }}>
-                  {digest.attachedUrls.map((url: string) => (
-                    <a
-                      key={url}
-                      href={url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{
-                        fontSize: '0.85rem',
-                        color: '#58a6ff',
-                        textDecoration: 'none',
-                        background: 'rgba(88, 166, 255, 0.1)',
-                        padding: '4px 10px',
-                        borderRadius: '100px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '4px',
-                      }}
-                    >
-                      <ExternalLink size={12} />
-                      {url.split('/p/')[1]?.split('/')[0] || 'View Post'}
-                    </a>
-                  ))}
-                </div>
-              </div>
+                {retry.isPending ? <Loader2 size={11} style={{ animation: 'spin 1s linear infinite' }} /> : <RefreshCw size={11} />}
+                Retry
+              </button>
             )}
           </div>
-        ) : (
-          <div
+        </Link>
+      ))}
+    </div>
+  );
+};
+
+const BlogTab = ({ posts, loading, brandId }: { posts: any[]; loading: boolean; brandId: string }) => {
+  const location = useLocation();
+  const qc = useQueryClient();
+  const retry = useMutation({
+    mutationFn: (id: string) => retryBlogPost(id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['inspo-blog', brandId] }),
+  });
+
+  if (loading) return <div style={{ color: '#8b949e' }}>Loading blog posts...</div>;
+
+  if (posts.length === 0) {
+    return (
+      <div style={{ padding: '2rem', textAlign: 'center', color: '#8b949e', border: '1px dashed var(--border)', borderRadius: '10px' }}>
+        No blog posts added yet. Paste a blog URL in "Add to InspoBase".
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+      {posts.map((p) => {
+        let domain = '';
+        try { domain = new URL(p.url).hostname } catch {}
+        return (
+          <Link
+            key={p.id}
+            to={`/blog-posts/${p.id}`}
+            state={{ backTo: location.pathname + location.search }}
             style={{
-              padding: '2rem',
-              textAlign: 'center',
-              color: '#8b949e',
-              background: 'rgba(255,255,255,0.02)',
-              borderRadius: '12px',
-              border: '1px dashed var(--border)',
+              background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: '10px',
+              padding: '1.1rem', display: 'flex', gap: '0.9rem', alignItems: 'flex-start',
+              textDecoration: 'none', color: 'inherit', transition: 'border-color 0.15s',
             }}
+            onMouseEnter={(e) => (e.currentTarget.style.borderColor = '#58a6ff66')}
+            onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'var(--border)')}
           >
-            No synthesis generated yet. Add some inspo items and trigger one.
-          </div>
-        )}
-      </section>
-
-      {/* Inspo Items Grid */}
-      <section>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            marginBottom: '1rem',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#c9d1d9' }}>
-            <Calendar size={18} />
-            <h2 style={{ fontSize: '1.25rem', margin: 0, border: 'none' }}>
-              Captured Inspo ({items?.length || 0})
-            </h2>
-          </div>
-        </div>
-
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
-            gap: '1.5rem',
-          }}
-        >
-          {items?.map((item: any) => (
-            <div
-              key={item.id}
-              style={{
-                background: 'var(--card-bg)',
-                border: '1px solid var(--border)',
-                borderRadius: '10px',
-                padding: '1.2rem',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '0.8rem',
-              }}
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'flex-start',
-                }}
-              >
-                <span
-                  style={{
-                    fontSize: '0.75rem',
-                    padding: '2px 8px',
-                    borderRadius: '100px',
-                    background:
-                      item.type === 'inspo'
-                        ? 'rgba(56, 139, 253, 0.15)'
-                        : 'rgba(163, 113, 247, 0.15)',
-                    color: item.type === 'inspo' ? '#58a6ff' : '#a371f7',
-                    border: `1px solid ${item.type === 'inspo' ? 'rgba(56, 139, 253, 0.3)' : 'rgba(163, 113, 247, 0.3)'}`,
-                  }}
-                >
-                  {item.type.toUpperCase()}
+            <img
+              src={domain ? `https://${domain}/favicon.ico` : ''}
+              alt=""
+              width={20}
+              height={20}
+              style={{ marginTop: '2px', borderRadius: '3px', flexShrink: 0 }}
+              onError={(e) => { (e.target as HTMLImageElement).style.display = 'none' }}
+            />
+            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <span style={{ fontSize: '0.9rem', fontWeight: 600, color: '#f0f6fc', lineHeight: 1.4 }}>
+                  {p.title ?? domain}
                 </span>
-                <span style={{ fontSize: '0.75rem', color: '#8b949e' }}>
-                  {formatDistanceToNow(new Date(item.createdAt), { addSuffix: true })}
-                </span>
+                <StatusBadge status={p.status} />
               </div>
-
-              {item.post && (
-                <div
+              {p.author && <span style={{ fontSize: '0.75rem', color: '#8b949e' }}>{p.author}</span>}
+              <span style={{ fontSize: '0.72rem', color: '#6e7681' }}>{domain}</span>
+              {p.failureReason && (
+                <span style={{ fontSize: '0.72rem', color: '#f85149' }}>{p.failureReason}</span>
+              )}
+              {p.status === 'failed' && (
+                <button
+                  onClick={(e) => { e.preventDefault(); e.stopPropagation(); retry.mutate(p.id); }}
+                  disabled={retry.isPending}
                   style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '10px',
-                    background: 'rgba(0,0,0,0.2)',
-                    padding: '8px',
-                    borderRadius: '6px',
+                    display: 'inline-flex', alignItems: 'center', gap: '0.35rem', alignSelf: 'flex-start',
+                    padding: '0.3rem 0.65rem', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 600,
+                    background: 'rgba(88,166,255,0.1)', border: '1px solid rgba(88,166,255,0.3)',
+                    color: '#58a6ff', cursor: 'pointer',
                   }}
                 >
-                  <div
-                    style={{
-                      width: '40px',
-                      height: '40px',
-                      background: '#333',
-                      borderRadius: '4px',
-                      overflow: 'hidden',
-                      flexShrink: 0,
-                    }}
-                  >
-                    {/* Placeholder for media if available */}
-                    <div
-                      style={{
-                        width: '100%',
-                        height: '100%',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        color: '#666',
-                      }}
-                    >
-                      <Sparkles size={16} />
-                    </div>
-                  </div>
-                  <div style={{ overflow: 'hidden' }}>
-                    <div style={{ fontWeight: 600, fontSize: '0.9rem', color: '#f0f6fc' }}>
-                      @{item.post.username}
-                    </div>
-                    <a
-                      href={item.post.instagramUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{
-                        fontSize: '0.75rem',
-                        color: '#8b949e',
-                        textDecoration: 'none',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '2px',
-                      }}
-                    >
-                      View on IG <ExternalLink size={10} />
-                    </a>
-                  </div>
-                </div>
+                  {retry.isPending ? <Loader2 size={11} style={{ animation: 'spin 1s linear infinite' }} /> : <RefreshCw size={11} />}
+                  Retry
+                </button>
               )}
-
-              {item.note && (
-                <div style={{ display: 'flex', gap: '8px', marginTop: '4px' }}>
-                  <MessageSquare
-                    size={14}
-                    style={{ color: '#8b949e', marginTop: '4px', flexShrink: 0 }}
-                  />
-                  <p
-                    style={{ margin: 0, fontSize: '0.9rem', color: '#c9d1d9', fontStyle: 'italic' }}
-                  >
-                    "{item.note}"
-                  </p>
-                </div>
-              )}
-
-              <div
-                style={{
-                  marginTop: 'auto',
-                  paddingTop: '0.5rem',
-                  display: 'flex',
-                  justifyContent: 'flex-end',
-                }}
-              >
-                <span
-                  style={{
-                    fontSize: '0.7rem',
-                    color: item.status === 'processed' ? '#3fb950' : '#d29922',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '4px',
-                  }}
-                >
-                  <div
-                    style={{
-                      width: '6px',
-                      height: '6px',
-                      borderRadius: '50%',
-                      background: item.status === 'processed' ? '#3fb950' : '#d29922',
-                    }}
-                  />
-                  {item.status.toUpperCase()}
-                </span>
-              </div>
             </div>
-          ))}
-          {items?.length === 0 && (
-            <div
-              style={{
-                gridColumn: '1 / -1',
-                textAlign: 'center',
-                padding: '3rem',
-                color: '#8b949e',
-              }}
+            <a
+              href={p.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              title="Open original post"
+              style={{ color: '#8b949e', flexShrink: 0, marginTop: '2px', display: 'flex' }}
             >
-              No items in your InspoBase yet.
-            </div>
-          )}
-        </div>
-      </section>
+              <ExternalLink size={14} />
+            </a>
+            <FileText size={16} style={{ color: '#8b949e', flexShrink: 0, marginTop: '2px' }} />
+          </Link>
+        )
+      })}
     </div>
   );
 };

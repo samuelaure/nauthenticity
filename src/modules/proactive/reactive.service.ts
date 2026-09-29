@@ -1,4 +1,4 @@
-import { prisma } from '../../db/prisma';
+import { prisma } from '../../modules/shared/prisma';
 import { logger } from '../../utils/logger';
 import { scrapePostByUrl } from '../../services/apify.service';
 import {
@@ -15,14 +15,14 @@ export const generateReactiveComments = async (
   );
 
   // 1. Fetch Brand Intelligence
-  const intelligence = await prisma.brandIntelligence.findUnique({
-    where: { brandId },
+  const intelligence = await prisma.brand.findUnique({
+    where: { id: brandId },
   });
   if (!intelligence) throw new Error('Brand intelligence not found');
 
   // 2. Resolve Post
   let post = await prisma.post.findUnique({
-    where: { instagramUrl: targetUrl },
+    where: { url: targetUrl },
     include: { transcripts: { orderBy: { createdAt: 'desc' }, take: 1 } },
   });
 
@@ -32,47 +32,40 @@ export const generateReactiveComments = async (
     if (!scraped) throw new Error('Failed to scrape post');
 
     post = await prisma.post.upsert({
-      where: { instagramUrl: targetUrl },
+      where: { url: targetUrl },
       update: {},
       create: {
-        instagramId: scraped.id || scraped.shortcode,
-        instagramUrl: targetUrl,
+        platformId: scraped.id || scraped.shortcode,
+        url: targetUrl,
         username: scraped.author.username,
         caption: scraped.caption,
         postedAt: new Date(scraped.takenAt),
-        likes: scraped.likesCount,
-        comments: scraped.commentsCount,
+        likes: Math.max(0, scraped.likesCount ?? 0),
+        comments: Math.max(0, scraped.commentsCount ?? 0),
       },
       include: { transcripts: { take: 1 } },
     });
   }
 
-  // 3. Fetch Profile Strategy
-  const target = await prisma.brandTarget.findUnique({
-    where: { brandId_username: { brandId, username: post.username || '' } },
-  });
-
-  // 4. Fetch Last Selected Comments
+  // 3. Fetch Last Selected Comments
   const lastFeedbacks = await prisma.commentFeedback.findMany({
     where: { brandId, isSelected: true },
     orderBy: { sentAt: 'desc' },
     take: 5,
   });
 
-  // 5. Generate
+  // 4. Generate
   const params: CommentSuggestionParams = {
     post: {
       caption: post.caption || '',
       transcriptText: post.transcripts[0]?.text || '',
-      instagramUrl: post.instagramUrl,
+      url: post.url,
       targetUsername: post.username || 'unknown',
     },
     brand: {
-      voicePrompt: intelligence.voicePrompt,
-      commentStrategy: intelligence.commentStrategy,
+      commentPrompt: intelligence.commentPrompt,
       suggestionsCount: intelligence.suggestionsCount,
     },
-    profileStrategy: target?.profileStrategy || null,
     lastSelectedComments: lastFeedbacks.map((f) => f.commentText),
   };
 

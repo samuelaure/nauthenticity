@@ -1,7 +1,30 @@
 import React from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { Heart, MessageCircle } from 'lucide-react';
 import { getMediaUrl, type Post } from '../lib/api';
+
+const STATUS_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
+  pending:     { label: 'Pending',     color: '#8b949e', bg: 'rgba(139,148,158,0.15)' },
+  downloading: { label: 'Downloading', color: '#58a6ff', bg: 'rgba(88,166,255,0.15)' },
+  optimizing:  { label: 'Optimizing',  color: '#d29922', bg: 'rgba(210,153,34,0.15)' },
+  computing:   { label: 'Computing',   color: '#bc8cff', bg: 'rgba(188,140,255,0.15)' },
+  failed:      { label: 'Failed',      color: '#f85149', bg: 'rgba(248,81,73,0.15)' },
+};
+
+const PostStatusBadge = ({ status }: { status: string }) => {
+  const cfg = STATUS_CONFIG[status];
+  if (!cfg) return null;
+  return (
+    <div style={{
+      position: 'absolute', bottom: 6, right: 6, zIndex: 10,
+      padding: '2px 7px', borderRadius: '100px', fontSize: '0.68rem', fontWeight: 600,
+      color: cfg.color, background: cfg.bg, border: `1px solid ${cfg.color}44`,
+      backdropFilter: 'blur(4px)',
+    }}>
+      {cfg.label}
+    </div>
+  );
+};
 
 interface PostGridItemProps {
   post: Post;
@@ -9,13 +32,16 @@ interface PostGridItemProps {
 
 export const PostGridItem = ({ post }: PostGridItemProps) => {
   const [isHovered, setIsHovered] = React.useState(false);
+  const location = useLocation();
   const media = post.media && post.media.length > 0 ? post.media[0] : null;
-  const thumbUrl = media ? getMediaUrl(media.thumbnailUrl || media.storageUrl) : null;
+  const rawThumb = media?.thumbnailUrl || (media?.type === 'image' ? media?.storageUrl : null);
+  const thumbUrl = rawThumb ? getMediaUrl(rawThumb) : null;
   const videoUrl = media && media.type === 'video' ? getMediaUrl(media.storageUrl) : null;
 
   return (
     <Link
       to={`/posts/${post.id}`}
+      state={{ backTo: location.pathname }}
       className="post-card"
       style={{
         textDecoration: 'none',
@@ -44,13 +70,17 @@ export const PostGridItem = ({ post }: PostGridItemProps) => {
             border: '1px solid rgba(255,255,255,0.1)',
           }}
         >
-          <img
-            src={
-              getMediaUrl(post.collaborators[0].profilePicUrl) || 'https://via.placeholder.com/24'
-            }
-            alt={post.collaborators[0].username}
-            style={{ width: '24px', height: '24px', borderRadius: '50%', objectFit: 'cover' }}
-          />
+          {getMediaUrl(post.collaborators[0].profilePicUrl) ? (
+            <img
+              src={getMediaUrl(post.collaborators[0].profilePicUrl)}
+              alt={post.collaborators[0].username}
+              style={{ width: '24px', height: '24px', borderRadius: '50%', objectFit: 'cover' }}
+            />
+          ) : (
+            <div style={{ width: '24px', height: '24px', borderRadius: '50%', background: 'rgba(255,255,255,0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '10px', color: '#aaa', flexShrink: 0 }}>
+              {post.collaborators[0].username[0]?.toUpperCase()}
+            </div>
+          )}
           <span style={{ color: 'white', fontSize: '0.75rem', fontWeight: 500 }}>
             {post.collaborators[0].username}
           </span>
@@ -61,22 +91,26 @@ export const PostGridItem = ({ post }: PostGridItemProps) => {
         <div style={{ width: '100%', height: '100%', position: 'relative' }}>
           {media.type === 'video' ? (
             <>
-              {isHovered ? (
+              {isHovered && videoUrl ? (
                 <video
-                  src={videoUrl!}
+                  src={videoUrl}
                   className="post-media"
                   muted
                   loop
                   autoPlay
                   style={{ objectFit: 'cover', width: '100%', height: '100%' }}
                 />
-              ) : (
+              ) : thumbUrl ? (
                 <img
-                  src={thumbUrl!}
+                  src={thumbUrl}
                   alt="Post Preview"
                   className="post-media"
                   style={{ objectFit: 'cover' }}
                 />
+              ) : (
+                <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#111', color: '#555', fontSize: '2rem' }}>
+                  🎥
+                </div>
               )}
               <div
                 style={{
@@ -115,6 +149,10 @@ export const PostGridItem = ({ post }: PostGridItemProps) => {
         >
           No Media
         </div>
+      )}
+
+      {post.status && post.status !== 'ready' && (
+        <PostStatusBadge status={post.status} />
       )}
 
       <div className="post-overlay">

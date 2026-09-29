@@ -3,6 +3,31 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { withRetry } from '../utils/retry';
 
+function reportApifyRun(opts: {
+  runId: string;
+  operation: string;
+  usageTotalUsd?: number;
+  metadata?: Record<string, unknown>;
+}): void {
+  const apiUrl = config.nauApiUrl;
+  const serviceToken = config.nauServiceKey;
+  if (!apiUrl) return;
+
+  fetch(`${apiUrl}/_service/usage/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${serviceToken}` },
+    body: JSON.stringify({
+      service: 'apify',
+      operation: opts.operation,
+      model: 'apify-actor',
+      provider: 'apify',
+      unit: 'usd',
+      costUsd: opts.usageTotalUsd ?? 0,
+      metadata: { runId: opts.runId, ...opts.metadata },
+    }),
+  }).catch(() => {});
+}
+
 const client = new ApifyClient({
   token: config.apify.token,
 });
@@ -122,6 +147,7 @@ const mapNauPostToApifyPost = (post: NauIGPost): ApifyInstagramPost => {
 
 const mapNauProfileToApifyProfile = (profile: NauIGProfile): ApifyProfileInfo => {
   return {
+    id: profile.id,
     username: profile.username,
     fullName: profile.fullName,
     biography: profile.biography,
@@ -157,7 +183,7 @@ export const runUniversalInstagramScraper = async (
         {
           mode,
           usernames: [username],
-          limit: mode === 'PROFILE' ? 1 : maxPosts,
+          limit: mode === 'PROFILE' ? 1 : maxPosts + 1,
           sortDirection: 'desc',
           proxyConfiguration: { useApifyProxy: true },
           ...(oldestPostDate ? { oldestPostDate } : {}),
@@ -185,6 +211,13 @@ export const runUniversalInstagramScraper = async (
     },
     { attempts: 3, delay: 5000, factor: 2 },
   );
+
+  reportApifyRun({
+    runId: run.id,
+    operation: `instagram_scrape_${mode.toLowerCase()}`,
+    usageTotalUsd: (run as any).usageTotalUsd,
+    metadata: { username, maxPosts },
+  });
 
   if (items.length === 0) {
     throw new Error(`[Apify] No items returned for ${username}`);
@@ -240,6 +273,13 @@ export const runUniversalProfilesScraper = async (
     { attempts: 3, delay: 5000, factor: 2 },
   );
 
+  reportApifyRun({
+    runId: run.id,
+    operation: 'instagram_scrape_profiles_batch',
+    usageTotalUsd: (run as any).usageTotalUsd,
+    metadata: { usernameCount: usernames.length },
+  });
+
   return {
     profiles: items as NauIGProfile[],
     runId: run.id,
@@ -282,6 +322,7 @@ export const runInstagramScraper = async (
 };
 
 export interface ApifyProfileInfo {
+  id?: string;           // Instagram's stable numeric profile ID (pk)
   username: string;
   fullName?: string;
   biography?: string;
@@ -371,6 +412,13 @@ export const runUniversalBatchInstagramScraper = async (
     { attempts: 3, delay: 5000, factor: 2 },
   );
 
+  reportApifyRun({
+    runId: run.id,
+    operation: 'instagram_scrape_feed_batch',
+    usageTotalUsd: (run as any).usageTotalUsd,
+    metadata: { usernameCount: usernames.length, maxPosts },
+  });
+
   // Filter out profile objects (which lack shortcode) and map posts
   const posts = items.filter((item) => !!item.shortcode) as NauIGPost[];
   const mappedItems = posts.map(mapNauPostToApifyPost);
@@ -395,8 +443,7 @@ export const scrapePostByUrl = async (
 
         const actorRun = await client.actor(config.apify.instagramUniversalActorId).call(
           {
-            mode: 'FEED', // Actor's input processor will detect it's a post URL
-            usernames: [url],
+            postUrls: [url],
             limit: 1,
             proxyConfiguration: { useApifyProxy: true },
           },
@@ -419,6 +466,85 @@ export const scrapePostByUrl = async (
     return post || null;
   } catch (error: any) {
     logger.error(`[Apify] Error scraping post by URL ${url}: ${error.message}`);
+    return null;
+  }
+};
+
+// --- Mobile single-post scraper (apify/instagram-scraper) ---
+//
+// The custom nau-ig-actor's postUrls path cannot be used for this: it never
+// recognised /reel/<code>/ (only the plural, non-post /reels/), so it treated
+// every reel URL as a username and scraped that account's own feed instead —
+// same wrong post for every request, confirmed against a real batch of 98.
+// Its single-post detail endpoint for /p/ URLs also hit a dead Instagram API
+// (__a=1) that requires a login this actor doesn't have. Both are fixed or
+// documented in code/apify-actors/actors/nau-ig-actor, but rather than lean
+// on a same-day fix under this much scrutiny, mobile reprocessing uses
+// Apify's own maintained Instagram Scraper instead — verified against real
+// posts to return correct, distinct content per URL requested.
+
+export interface MobileCaptureMedia {
+  type: 'image' | 'video';
+  url: string;
+  width?: number;
+  height?: number;
+}
+
+export interface MobileCapturePost {
+  shortcode: string;
+  url: string;
+  caption: string | null;
+  takenAt: string;
+  ownerUsername: string | null;
+  media: MobileCaptureMedia[];
+}
+
+export const scrapeMobileCapture = async (url: string): Promise<MobileCapturePost | null> => {
+  logger.info(`[Apify] Scraping mobile capture via official Instagram Scraper: ${url}`);
+
+  try {
+    const actorRun = await client.actor(config.apify.instagramDirectScraperActorId).call(
+      { directUrls: [url], resultsLimit: 1 },
+      { waitSecs: 600, memory: 1024 },
+    );
+
+    if (actorRun.status !== 'SUCCEEDED') {
+      logger.warn(`[Apify] instagram-scraper run ${actorRun.id} status: ${actorRun.status}`);
+      return null;
+    }
+
+    const { items } = await client.dataset(actorRun.defaultDatasetId).listItems();
+    const item = items[0] as any;
+    if (!item || !item.shortCode) return null;
+
+    // Sidecar (carousel) posts carry their media in childPosts; everything
+    // else is a single item described at the top level.
+    const rawMediaItems: any[] = item.childPosts?.length ? item.childPosts : [item];
+
+    const media: MobileCaptureMedia[] = rawMediaItems
+      .map((m) => {
+        const isVideo = m.type === 'Video' && !!m.videoUrl;
+        const mediaUrl = isVideo ? m.videoUrl : m.displayUrl;
+        if (!mediaUrl) return null;
+        return {
+          type: isVideo ? 'video' : 'image',
+          url: mediaUrl,
+          width: m.originalWidth ?? m.dimensionsWidth ?? undefined,
+          height: m.originalHeight ?? m.dimensionsHeight ?? undefined,
+        } as MobileCaptureMedia;
+      })
+      .filter((m): m is MobileCaptureMedia => m !== null);
+
+    return {
+      shortcode: item.shortCode,
+      url: item.url ?? url,
+      caption: item.caption ?? null,
+      takenAt: item.timestamp ?? new Date().toISOString(),
+      ownerUsername: item.ownerUsername ?? null,
+      media,
+    };
+  } catch (error: any) {
+    logger.error(`[Apify] Error scraping mobile capture ${url}: ${error.message}`);
     return null;
   }
 };

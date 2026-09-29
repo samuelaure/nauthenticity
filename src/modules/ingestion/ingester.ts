@@ -1,5 +1,7 @@
 import { runInstagramScraper } from '../../services/apify.service';
-import { prisma } from '../../db/prisma';
+import { prisma } from '../../modules/shared/prisma';
+import { upsertSocialProfile } from '../../modules/shared/upsert-social-profile';
+import { sanitiseUsername } from '../../modules/shared/sanitize-username';
 import { downloadQueue } from '../../queues/download.queue';
 import { logger } from '../../utils/logger';
 
@@ -11,14 +13,13 @@ export const ingestProfile = async (
 ) => {
   logger.info(`[Ingester] Starting ingestion for ${username}`);
 
-  // 0. Ensure Account exists (Identity) - Placeholder
-  let account = await prisma.igProfile.findUnique({ where: { username } });
-  if (!account) {
-    logger.info(`[Ingester] Account ${username} not found. Creating placeholder.`);
-    account = await prisma.igProfile.create({
-      data: { username, lastScrapedAt: new Date() },
-    });
-  }
+  // 0. Ensure SocialProfile exists (Identity) — use externalId for stable dedup once known.
+  // externalId is populated after scraping; on first call we only have username.
+  let account = await upsertSocialProfile({
+    platform: 'instagram',
+    username,
+    extraUpdate: { lastScrapedAt: new Date() },
+  });
 
   let oldestPostDate: string | undefined;
   if (options.updateSync) {
@@ -91,21 +92,41 @@ export const ingestProfile = async (
 
     items = scrapeResult.items;
 
-    // Immediately update the main account with the high-res profile found during the feed scrape
+    // Immediately update the main account with the high-res profile found during the feed scrape.
+    // Also store externalId (Instagram's stable numeric ID) so future lookups are rename-proof.
     if (scrapeResult.profile && scrapeResult.profile.username) {
       const hdUrl = scrapeResult.profile.profilePicUrlHD || scrapeResult.profile.profilePicUrl;
+      // Re-upsert by externalId now that we have it — this merges any username-keyed record
+      // with the now-known stable ID, and handles username renames correctly.
+      account = await upsertSocialProfile({
+        platform: 'instagram',
+        username: scrapeResult.profile.username,
+        externalId: scrapeResult.profile.id ?? null,
+        extraUpdate: {
+          ...(scrapeResult.profile.postsCount != null ? { totalPostCount: scrapeResult.profile.postsCount } : {}),
+        },
+      });
       if (hdUrl) {
-        await prisma.igProfile.updateMany({
-          where: { username: scrapeResult.profile.username },
+        // Only set the Instagram URL as a placeholder if no R2-hosted URL is stored yet
+        await prisma.socialProfile.updateMany({
+          where: {
+            id: account.id,
+            NOT: { profileImageUrl: { startsWith: 'https://media.9nau.com' } },
+          },
           data: { profileImageUrl: hdUrl },
         });
-        // Queue Profile Image download
+      }
+      if (hdUrl) {
         await downloadQueue.add('process-profile-image', {
           username: scrapeResult.profile.username,
           url: hdUrl,
           contextUsername: username,
         });
       }
+
+      // Push platformId/username/image to flownau (no-op for non-owned profiles).
+      const { pushProfileMetadataToFlownau } = await import('../sync/flownau-client');
+      pushProfileMetadataToFlownau(account.id).catch(() => {});
     }
 
     // Finalize the run after finished
@@ -147,27 +168,29 @@ export const ingestProfile = async (
         });
       }
       // 2. Data Mapping (Resiliency for different actors)
-      const instagramUrl =
+      const url =
         item.url || (item.shortcode ? `https://www.instagram.com/p/${item.shortcode}/` : null);
 
-      if (!instagramUrl) {
+      if (!url) {
         logger.warn(`[Ingester] Skipping item without URL/Shortcode: ${JSON.stringify(item)}`);
         continue;
       }
 
-      const instagramId = item.id || item.shortcode;
+      const platformId = item.id || item.shortcode;
       // Force the post to belong to the account we are scraping (User Request)
       const postUsername = username;
 
       // 1. Identify all collaborators (Owner + Co-authors + Tagged)
       const collaborators: any[] = [];
-      const primaryOwner = item.ownerUsername || item.accountUsername || item.account_username;
+      const rawPrimaryOwner = item.ownerUsername || item.accountUsername || item.account_username;
+      const primaryOwner = rawPrimaryOwner ? sanitiseUsername(rawPrimaryOwner) : rawPrimaryOwner;
 
       // Joint Authors (Official collab)
       const coauthors = item.coauthorProducers || item.coauthor_producers || [];
       if (Array.isArray(coauthors)) {
         coauthors.forEach((c: any) => {
-          const u = c.username || c.user?.username;
+          const rawU = c.username || c.user?.username;
+          const u = rawU ? sanitiseUsername(rawU) : rawU;
           const p = c.profilePicUrl || c.profile_pic_url || c.user?.profilePicUrl;
           if (u && u !== username) {
             collaborators.push({ username: u, profilePicUrl: p, role: 'co-author' });
@@ -188,27 +211,18 @@ export const ingestProfile = async (
         collaborators.push({ username: primaryOwner, profilePicUrl: p, role: 'origin' });
       }
 
-      // 2. Ensure all discovered collaborators have Accounts and local avatars
+      // 2. Ensure all discovered collaborators have SocialProfiles
       for (const collab of collaborators) {
-        let collabAccount = await prisma.igProfile.findUnique({
-          where: { username: collab.username },
-        });
-        if (!collabAccount && collab.username) {
-          collabAccount = await prisma.igProfile.create({
-            data: {
-              username: collab.username,
-              profileImageUrl: collab.profilePicUrl,
-              lastScrapedAt: new Date(),
-            },
-          });
-        }
+        let collabAccount = collab.username
+          ? await prisma.socialProfile.upsert({
+              where: { platform_username: { platform: 'instagram', username: collab.username } },
+              create: { platform: 'instagram', username: collab.username, profileImageUrl: collab.profilePicUrl, lastScrapedAt: new Date() },
+              update: {},
+            })
+          : null;
 
-        // Queue collab profile image download if we have a URL and it's not local
-        if (
-          collab.profilePicUrl &&
-          (!collabAccount?.profileImageUrl ||
-            !collabAccount.profileImageUrl.startsWith('/content/'))
-        ) {
+        // Queue collab profile image download only if we don't have one stored yet
+        if (collab.profilePicUrl && !collabAccount?.profileImageUrl) {
           await downloadQueue.add('process-profile-image', {
             username: collab.username,
             url: collab.profilePicUrl,
@@ -225,26 +239,28 @@ export const ingestProfile = async (
         : item.timestamp
           ? new Date(item.timestamp)
           : new Date();
-      const likes = item.likes ?? item.likesCount ?? 0;
-      const comments = item.comments ?? item.commentsCount ?? 0;
+      const likes = Math.max(0, item.likes ?? item.likesCount ?? 0);
+      const comments = Math.max(0, item.comments ?? item.commentsCount ?? 0);
       const videoUrl =
         item.video_links && item.video_links.length > 0 ? item.video_links[0] : item.videoUrl;
 
-      // 3. Upsert Post
+      // 3. Upsert Post — link to SocialProfile by id
       const post = await prisma.post.upsert({
-        where: { instagramUrl: instagramUrl },
+        where: { url },
         update: {
           likes,
           comments,
-          instagramId,
-          username: postUsername, // Link to processed account
+          platformId,
+          username: postUsername,
+          socialProfileId: account.id,
           collaborators: collaborators.length > 0 ? collaborators : undefined,
-          runId: runId, // Link to the latest run
+          runId: runId,
         },
         create: {
-          instagramId,
-          instagramUrl: instagramUrl,
+          platformId,
+          url,
           username: postUsername,
+          socialProfileId: account.id,
           collaborators: collaborators.length > 0 ? collaborators : undefined,
           caption: item.caption,
           postedAt: takenAt,
@@ -278,7 +294,7 @@ export const ingestProfile = async (
       }
 
       if (mediaItems.length === 0) {
-        logger.warn(`[Ingester] Post ${instagramId} has NO media items.`);
+        logger.warn(`[Ingester] Post ${platformId} has NO media items.`);
       }
 
       for (let i = 0; i < mediaItems.length; i++) {
@@ -289,8 +305,10 @@ export const ingestProfile = async (
         let mediaInDb = post.media.find((m) => m.index === i);
 
         if (mediaInDb) {
-          // IMPORTANT: If we already have a local path, DO NOT overwrite with CDN link
-          if (!mediaInDb.storageUrl.startsWith('/content/')) {
+          // Only overwrite storageUrl if we haven't yet moved the file to our own storage.
+          // After download/optimization, storageUrl differs from the original url.
+          const notYetDownloaded = mediaInDb.storageUrl === mediaInDb.url;
+          if (notYetDownloaded) {
             mediaInDb = await prisma.media.update({
               where: { id: mediaInDb.id },
               data: { storageUrl: media.url, url: media.url },
@@ -310,8 +328,8 @@ export const ingestProfile = async (
         }
 
         // 6. Queue for Local Storage (Both Images and Videos)
-        // If it's already local, we skip
-        if (!mediaInDb.storageUrl.startsWith('/content/')) {
+        // Skip if already moved to our own storage (storageUrl has been updated from the original url)
+        if (mediaInDb.storageUrl === mediaInDb.url) {
           await downloadQueue.add(
             'process-media',
             {

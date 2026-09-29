@@ -1,11 +1,13 @@
 import { useState, useEffect } from 'react';
-import { Building2, Users, Loader2, Check, Settings } from 'lucide-react';
-import { getToken } from '../lib/auth';
+import { Building2, Users, Loader2, Check, Settings, Bell, BellOff } from 'lucide-react';
+import pkg from '../../package.json';
 
 type Workspace = { id: string; name: string };
 type Member = {
   id: string;
+  userId: string;
   role: string;
+  notificationSettings: Record<string, boolean>;
   user: { id: string; email: string; name: string | null };
 };
 
@@ -28,11 +30,8 @@ export function WorkspaceSettings() {
       return;
     }
 
-    const token = getToken();
-    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-
     // Load the workspace name by fetching the full list and finding the active one
-    fetch('/api/workspaces', { headers })
+    fetch('/api/v1/workspaces', { credentials: 'include' })
       .then((r) => (r.ok ? r.json() : []))
       .then((data: Workspace[]) => {
         const ws = data.find((w) => w.id === workspaceId) ?? null;
@@ -46,9 +45,9 @@ export function WorkspaceSettings() {
       .finally(() => setLoading(false));
 
     // Load members separately
-    fetch(`/api/workspaces/${workspaceId}/members`, { headers })
+    fetch(`/api/v1/workspaces/${workspaceId}/members`, { credentials: 'include' })
       .then((r) => (r.ok ? r.json() : []))
-      .then((data: Member[]) => setMembers(data))
+      .then((data: { members?: Member[] } | Member[]) => setMembers(Array.isArray(data) ? data : (data.members ?? [])))
       .catch(() => {})
       .finally(() => setMembersLoading(false));
   }, [workspaceId]);
@@ -57,13 +56,10 @@ export function WorkspaceSettings() {
     if (!name.trim() || name.trim() === originalName || !workspaceId) return;
     setSaving(true);
     try {
-      const token = getToken();
-      const res = await fetch(`/api/workspaces/${workspaceId}`, {
+      const res = await fetch(`/api/v1/workspaces/${workspaceId}`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: name.trim() }),
       });
       if (!res.ok) throw new Error();
@@ -79,18 +75,40 @@ export function WorkspaceSettings() {
 
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviting, setInviting] = useState(false);
+  const [togglingNotifId, setTogglingNotifId] = useState<string | null>(null);
+
+  const handleToggleNotification = async (member: Member) => {
+    if (!workspaceId) return;
+    const enabled = member.notificationSettings?.nauthenticity !== false;
+    setTogglingNotifId(member.user.id);
+    try {
+      const res = await fetch(`/api/v1/workspaces/${workspaceId}/members/${member.user.id}/notifications`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app: 'nauthenticity', enabled: !enabled }),
+      });
+      if (!res.ok) throw new Error();
+      setMembers(members.map((m) =>
+        m.id === member.id
+          ? { ...m, notificationSettings: { ...m.notificationSettings, nauthenticity: !enabled } }
+          : m
+      ));
+    } catch {
+      alert('Failed to update notification settings.');
+    } finally {
+      setTogglingNotifId(null);
+    }
+  };
 
   const handleInvite = async () => {
     if (!inviteEmail.trim() || !workspaceId) return;
     setInviting(true);
     try {
-      const token = getToken();
-      const res = await fetch(`/api/workspaces/${workspaceId}/members`, {
+      const res = await fetch(`/api/v1/workspaces/${workspaceId}/members`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: inviteEmail.trim() }),
       });
       if (!res.ok) {
@@ -110,10 +128,9 @@ export function WorkspaceSettings() {
   const handleRemove = async (userId: string) => {
     if (!workspaceId || !confirm('Are you sure you want to remove this member?')) return;
     try {
-      const token = getToken();
-      const res = await fetch(`/api/workspaces/${workspaceId}/members/${userId}`, {
+      const res = await fetch(`/api/v1/workspaces/${workspaceId}/members/${userId}`, {
         method: 'DELETE',
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: 'include',
       });
       if (!res.ok) throw new Error();
       setMembers(members.filter((m) => m.user.id !== userId));
@@ -321,6 +338,21 @@ export function WorkspaceSettings() {
                     >
                       {m.role}
                     </span>
+                    {(() => {
+                      const notifEnabled = m.notificationSettings?.nauthenticity !== false;
+                      return (
+                        <button
+                          onClick={() => handleToggleNotification(m)}
+                          disabled={togglingNotifId === m.user.id}
+                          title={notifEnabled ? 'Disable naŭthenticity notifications' : 'Enable naŭthenticity notifications'}
+                          style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: '4px', display: 'flex', color: notifEnabled ? '#58a6ff' : '#484f58' }}
+                        >
+                          {togglingNotifId === m.user.id
+                            ? <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                            : notifEnabled ? <Bell size={14} /> : <BellOff size={14} />}
+                        </button>
+                      );
+                    })()}
                     {m.role !== 'owner' && (
                       <button
                         onClick={() => handleRemove(m.user.id)}
@@ -343,6 +375,9 @@ export function WorkspaceSettings() {
           )}
         </div>
       </div>
+      <p style={{ marginTop: '32px', fontSize: '11px', color: '#484f58' }}>
+        naŭthenticity v{pkg.version}
+      </p>
     </div>
   );
 }

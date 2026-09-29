@@ -50,16 +50,17 @@ export const AccountView = () => {
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: '1.5rem', marginBottom: '2rem' }}>
-        <img
-          src={getMediaUrl(account.profileImageUrl) || 'https://via.placeholder.com/100'}
-          alt={account.username}
-          style={{
-            width: '80px',
-            height: '80px',
-            borderRadius: '50%',
-            border: '2px solid var(--border)',
-          }}
-        />
+        {getMediaUrl(account.profileImageUrl ?? undefined) ? (
+          <img
+            src={getMediaUrl(account.profileImageUrl ?? undefined)}
+            alt={account.username}
+            style={{ width: '80px', height: '80px', borderRadius: '50%', border: '2px solid var(--border)', objectFit: 'cover' }}
+          />
+        ) : (
+          <div style={{ width: '80px', height: '80px', borderRadius: '50%', border: '2px solid var(--border)', background: 'var(--bg-card)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '2rem', color: 'var(--text-secondary)', flexShrink: 0 }}>
+            {account.username[0]?.toUpperCase()}
+          </div>
+        )}
         <div>
           <h1 style={{ margin: 0, fontSize: '2rem' }}>@{account.username}</h1>
           <span style={{ color: 'var(--text-secondary)' }}>
@@ -75,7 +76,7 @@ export const AccountView = () => {
           style={{
             padding: '0.5rem',
             borderRadius: '4px',
-            background: 'var(--card-bg)',
+            background: 'var(--bg-card)',
             color: 'var(--text-primary)',
             border: '1px solid var(--border)',
           }}
@@ -142,7 +143,7 @@ export const AccountView = () => {
             min={1}
             max={10000}
             style={{
-              background: 'var(--card-bg)',
+              background: 'var(--bg-card)',
               border: '1px solid var(--border)',
               color: 'var(--text-primary)',
               padding: '0.5rem',
